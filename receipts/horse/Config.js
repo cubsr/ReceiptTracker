@@ -1,17 +1,21 @@
 // ============================================================
-// CONFIG.JS — Edit this file to configure the receipt tracker
+// CONFIG.JS — Horse receipt tracker
 // ============================================================
-// NOTE: API keys and the Receipts folder ID are stored in .env
-// (gitignored). Edit .env directly for those sensitive values.
+// Paste this into the horse Apps Script project next to
+// receipts/ReceiptTrackingAutomation.js.
+// This repo is public: enter real API keys and folder IDs in the
+// Apps Script editor only, and never commit them here.
 
 // Expense categories shown in the monthly summary table.
-// Edit this array, then run: Manage Transactions → Regenerate Categories from Array
-const CATEGORIES = ['Insurance', 'Media marketing', 'Accounting/Attorney', 'Vehicle', 'Services', 'Property maintenance', 'Horse maintenance'];
+// Edit this array, then run: Manage Transactions → Add Categories from Code
+const CATEGORIES = ['Insurance', 'Media Marketing', 'Accounting/Attorney', 'Vehicle', 'Services', 'Property Maintenance', 'Horse Maintenance'];
 
 const API_KEY_USERS = {
   'Levi-key': 'Levi',
 };
 
+// Required before sending photos: while this is blank, every photo
+// creates a new Receipts folder in Drive.
 const RECEIPTS_FOLDER_ID = '';
 
 // Maps user-friendly input text to the category name above.
