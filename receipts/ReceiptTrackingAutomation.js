@@ -32,12 +32,66 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
 
 const MANUAL_LOG_START_COL = 9; // Column I — manual entries log (to the right of the transaction log)
 
+const LOCK_WAIT_MS = 30000; // how long a write waits for another receipt or menu action to finish
+
+/**
+ * Parses a receipt date in the script timezone. new Date('YYYY-MM-DD') would
+ * parse it as UTC, which lands on the previous day in US timezones.
+ * Handles both 'YYYY-MM-DD' and full ISO date strings.
+ */
+function parseReceiptDate(dateString) {
+  if (dateString.includes('T')) {
+    return new Date(dateString);
+  }
+  const parts = dateString.split('-');
+  return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
+}
+
+/**
+ * Returns the expense categories in the summary header (row 2), in column order
+ * from column B. Stops at TOTAL because the profit and net tables share row 2
+ * and have their own "Other" and "TOTAL" columns.
+ */
+function getExpenseCategories(sheet) {
+  const headers = sheet.getRange(2, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const totalIndex = headers.indexOf('TOTAL');
+  return headers.slice(1, totalIndex === -1 ? headers.length : totalIndex);
+}
+
+/**
+ * Returns the 1-based column of the expense table's TOTAL. This moves right when
+ * categories are added from receipts, so it can't be derived from CATEGORIES.
+ */
+function getExpenseTotalColumn(sheet) {
+  return getExpenseCategories(sheet).length + 2;
+}
+
+/**
+ * Runs a menu action while holding the script lock, so it can't overwrite a
+ * receipt that is being saved. Returns false if the lock wasn't available.
+ */
+function runWithLock(ui, action) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) {
+    ui.alert('Busy', 'A receipt is being saved. Please try again in a moment.', ui.ButtonSet.OK);
+    return false;
+  }
+  try {
+    action();
+    SpreadsheetApp.flush(); // commit before the next writer reads
+  } finally {
+    lock.releaseLock();
+  }
+  return true;
+}
+
 /**
  * Main function - accepts photo as base64 string
  * Params:
  * date, category, amount, apiKey, photosBase64
  */
 function doPost(e) {
+  const lock = LockService.getScriptLock();
   try {
     const params = JSON.parse(e.postData.contents);
     
@@ -91,6 +145,14 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
     
+    // One receipt at a time from here: the summary update reads a cell, then writes it
+    if (!lock.tryLock(LOCK_WAIT_MS)) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: 'Another receipt is being saved. Please try again in a moment.'
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     // Upload photos to Google Drive if provided
     let fileLinks = [];
     if (params.photosBase64 && Array.isArray(params.photosBase64) && params.photosBase64.length > 0) {
@@ -133,9 +195,10 @@ function doPost(e) {
       fileLinks,
       userName
     );
+    SpreadsheetApp.flush(); // commit before the lock is released
     
     // Create user-friendly success message
-    const date = new Date(params.date);
+    const date = parseReceiptDate(params.date);
     const month = MONTHS[date.getMonth()];
     const year = date.getFullYear();
     const friendlyDate = `${month} ${date.getDate()}, ${year}`;
@@ -169,6 +232,8 @@ function doPost(e) {
       success: false,
       error: 'Something went wrong. Please try again.'
     })).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock(); // no effect if the lock was never acquired
   }
 }
 
@@ -195,15 +260,7 @@ function uploadPhotosToDrive(photosBase64, dateString, category, userName) {
  * Uploads photo to Google Drive in organized folder structure
  */
 function uploadPhotoToDrive(base64Data, dateString, category, userName, photoIndex = 0) {
-  // Parse date in script timezone to avoid UTC conversion issues
-  let date;
-  if (dateString.includes('T')) {
-    date = new Date(dateString);
-  } else {
-    const parts = dateString.split('-');
-    date = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
-  }
-  
+  const date = parseReceiptDate(dateString);
   const year = date.getFullYear();
   const month = MONTHS[date.getMonth()];
   
@@ -263,18 +320,7 @@ function getOrCreateFolder(parentFolder, folderName) {
 function addReceipt(dateString, category, amount, fileLinks, userName) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   
-  // Parse date in script timezone to avoid UTC conversion issues
-  // Handle both 'YYYY-MM-DD' and full ISO date strings
-  let date;
-  if (dateString.includes('T')) {
-    // Full ISO string with time
-    date = new Date(dateString);
-  } else {
-    // Date-only string (YYYY-MM-DD) - parse as local date
-    const parts = dateString.split('-');
-    date = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
-  }
-  
+  const date = parseReceiptDate(dateString);
   const year = date.getFullYear();
   const month = MONTHS[date.getMonth()];
   
@@ -288,8 +334,7 @@ function addReceipt(dateString, category, amount, fileLinks, userName) {
   const categoryReady = ensureCategoryExists(sheet, category);
   if (!categoryReady) {
     // Category doesn't exist and can't be added (past year sheet)
-    const headers = sheet.getRange(2, 1, 1, sheet.getLastColumn()).getValues()[0];
-    if (!headers.includes(category)) {
+    if (!getExpenseCategories(sheet).includes(category)) {
       throw new Error(`Category "${category}" does not exist in the ${year} sheet. Past year sheets cannot have new categories added.`);
     }
   }
@@ -322,7 +367,7 @@ function ensureCategoryExists(sheet, category) {
   const headers = headerRange.getValues()[0];
 
   // Check if category already exists
-  const categoryExists = headers.includes(category);
+  const categoryExists = getExpenseCategories(sheet).includes(category);
 
   if (!categoryExists) {
     // Find the column before TOTAL (last column)
@@ -634,8 +679,7 @@ function sheetHasProfitTable(sheet) {
  * Adds the profit table to a specific sheet
  */
 function addProfitTableToSheet(sheet, year) {
-  const expensesColumns = CATEGORIES.length + 2;
-  const profitStartColumn = expensesColumns + 3;
+  const profitStartColumn = getExpenseTotalColumn(sheet) + 3;
   const profitStartColLetter = String.fromCharCode(65 + profitStartColumn - 1);
   
   const startRow = 1;
@@ -778,7 +822,6 @@ function sheetHasNetResultsTable(sheet) {
  * Adds the net results table to a specific sheet
  */
 function addNetResultsTableToSheet(sheet, year) {
-  const expensesColumns = CATEGORIES.length + 2;
   const profitColumns = 4;
   // Find profit table by scanning row 1 rather than relying on a fixed offset
   const row1 = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
@@ -787,7 +830,7 @@ function addNetResultsTableToSheet(sheet, year) {
   
   const startRow = 1;
   
-  const expensesTotalCol = expensesColumns;
+  const expensesTotalCol = getExpenseTotalColumn(sheet);
   const profitTotalCol = profitStartColumn + 3;
   const profitTotalColLetter = String.fromCharCode(64 + profitTotalCol);
   const expensesTotalColLetter = String.fromCharCode(64 + expensesTotalCol);
@@ -885,7 +928,7 @@ function insertTransaction() {
     return;
   }
   
-  const date = new Date(dateStr);
+  const date = parseReceiptDate(dateStr);
   if (isNaN(date.getTime())) {
     ui.alert('Error', 'Invalid date format. Use YYYY-MM-DD', ui.ButtonSet.OK);
     return;
@@ -989,11 +1032,17 @@ function addTransaction(sheet, date, month, category, amount, fileLinks, userNam
       // Single photo - direct link
       sheet.getRange(lastRow, 5).setFormula(`=HYPERLINK("${fileLinks[0]}", "View Receipt")`);
     } else {
-      // Multiple photos - create dropdown or comma-separated links
-      const linkText = fileLinks.map((link, index) => 
-        `=HYPERLINK("${link}", "Photo ${index + 1}")`
-      ).join(', ');
-      sheet.getRange(lastRow, 5).setFormula(linkText);
+      // Multiple photos - a cell can't hold several HYPERLINK formulas, so link
+      // each "Photo N" label with rich text instead
+      const labels = fileLinks.map((link, index) => `Photo ${index + 1}`);
+      const richText = SpreadsheetApp.newRichTextValue().setText(labels.join(', '));
+      let start = 0;
+      fileLinks.forEach((link, index) => {
+        const end = start + labels[index].length;
+        richText.setLinkUrl(start, end, link);
+        start = end + 2; // skip the ', ' separator
+      });
+      sheet.getRange(lastRow, 5).setRichTextValue(richText.build());
     }
   }
 }
@@ -1011,16 +1060,14 @@ function updateMonthlySummary(sheet, month, category, amount) {
   }
   
   // Find category column dynamically
-  const headerRow = 2;
-  const headers = sheet.getRange(headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
-  const categoryIndex = headers.indexOf(category);
+  const categoryIndex = getExpenseCategories(sheet).indexOf(category);
   
   if (categoryIndex === -1) {
     throw new Error('Category not found in sheet: ' + category);
   }
   
   const row = firstMonthRow + monthIndex;
-  const col = categoryIndex + 1; // Convert to 1-based column
+  const col = categoryIndex + 2; // Categories start at column B
   
   // Get current value and add new amount
   const currentValue = sheet.getRange(row, col).getValue() || 0;
@@ -1106,19 +1153,32 @@ function applyManualEntries() {
   );
   if (confirm !== ui.Button.YES) return;
 
-  const mainHeaders = sheet.getRange(2, 1, 1, sheet.getLastColumn()).getValues()[0];
+  let appliedCount = 0;
+  const skipped = [];
 
-  for (const p of pending) {
-    if (!mainHeaders.includes(p.category)) {
-      Logger.log(`Category "${p.category}" not in summary header, skipping row ${p.row}`);
-      continue;
+  const completed = runWithLock(ui, () => {
+    const categories = getExpenseCategories(sheet);
+    // Look this up again: a receipt with a new category may have shifted the log
+    const currentStartCol = findManualLogStartCol(sheet);
+
+    for (const p of pending) {
+      if (!categories.includes(p.category)) {
+        skipped.push(`row ${p.row} (${p.category})`);
+        continue;
+      }
+      updateMonthlySummary(sheet, p.month, p.category, p.amount);
+      // Mark row as applied with light green background
+      sheet.getRange(p.row, currentStartCol, 1, 5).setBackground('#b7e1cd');
+      appliedCount++;
     }
-    updateMonthlySummary(sheet, p.month, p.category, p.amount);
-    // Mark row as applied with light green background
-    sheet.getRange(p.row, manualStartCol, 1, 5).setBackground('#b7e1cd');
-  }
+  });
+  if (!completed) return;
 
-  ui.alert('Done', `${pending.length} new item(s) applied to the monthly summary.`, ui.ButtonSet.OK);
+  let doneMsg = `${appliedCount} new item(s) applied to the monthly summary.`;
+  if (skipped.length) {
+    doneMsg += `\n\nSkipped, category not in the summary table: ${skipped.join(', ')}`;
+  }
+  ui.alert('Done', doneMsg, ui.ButtonSet.OK);
 }
 
 /**
@@ -1136,26 +1196,7 @@ function regenerateSheetCategories() {
     return;
   }
 
-  // Read current sheet categories from header row — only up to the TOTAL column
-  // to avoid picking up profit/net table headers that also live in row 2.
-  const currentHeaders = sheet.getRange(2, 1, 1, sheet.getLastColumn()).getValues()[0];
-  const totalColIdx = currentHeaders.indexOf('TOTAL'); // 0-based
-  const expenseHeaders = totalColIdx !== -1 ? currentHeaders.slice(0, totalColIdx) : currentHeaders;
-  const sheetCategories = expenseHeaders.filter(h => h && h !== 'Month');
-  const totalCols = sheet.getLastColumn();
-
-  // Capture main summary data keyed by [month][category]
-  const savedData = {};
-  for (let i = 0; i < MONTHS.length; i++) {
-    const month = MONTHS[i];
-    savedData[month] = {};
-    for (const cat of sheetCategories) {
-      const colIdx = currentHeaders.indexOf(cat);
-      if (colIdx !== -1) {
-        savedData[month][cat] = sheet.getRange(3 + i, colIdx + 1).getValue() || 0;
-      }
-    }
-  }
+  const sheetCategories = getExpenseCategories(sheet).filter(h => h);
 
   // Compute diff
   const surviving = CATEGORIES.filter(c => sheetCategories.includes(c));
@@ -1171,8 +1212,58 @@ function regenerateSheetCategories() {
   const confirm = ui.alert('Regenerate Categories', confirmMsg, ui.ButtonSet.YES_NO);
   if (confirm !== ui.Button.YES) return;
 
-  // Clear main summary area (rows 2-15, all cols up to current last col)
+  if (!runWithLock(ui, () => rebuildSummaryTables(sheet))) return;
+
+  // Refresh the category dropdown in the manual entries log
+  refreshManualLogValidation(sheet);
+
+  ui.alert('Done', `Categories regenerated.\n\nKept: ${surviving.join(', ') || 'none'}\nAdded: ${added.join(', ') || 'none'}\nRemoved: ${dropped.join(', ') || 'none'}`, ui.ButtonSet.OK);
+}
+
+/**
+ * Rewrites the summary, profit and net tables from the CATEGORIES array.
+ * Reads every value it needs before clearing anything.
+ */
+function rebuildSummaryTables(sheet) {
+  const totalCols = sheet.getLastColumn();
+
+  // Capture main summary data keyed by [month][category]
+  const sheetCategories = getExpenseCategories(sheet);
+  const savedData = {};
+  for (let i = 0; i < MONTHS.length; i++) {
+    const month = MONTHS[i];
+    savedData[month] = {};
+    sheetCategories.forEach((cat, j) => {
+      savedData[month][cat] = sheet.getRange(3 + i, 2 + j).getValue() || 0;
+    });
+  }
+
+  // Find profit table's current column by scanning row 1 for "PROFIT"
+  let oldProfitStartCol = -1;
+  const row1Values = sheet.getRange(1, 1, 1, totalCols).getValues()[0];
+  for (let c = 0; c < row1Values.length; c++) {
+    if (row1Values[c] && row1Values[c].toString().includes('PROFIT')) {
+      oldProfitStartCol = c + 1; // 1-based
+      break;
+    }
+  }
+
+  // Save profit table data (Square + Other, rows 3-14)
+  const savedProfitData = []; // array of [square, other] per month
+  let hasProfitTable = oldProfitStartCol !== -1;
+  if (hasProfitTable) {
+    for (let i = 0; i < MONTHS.length; i++) {
+      const row = 3 + i;
+      const square = sheet.getRange(row, oldProfitStartCol + 1).getValue();
+      const other = sheet.getRange(row, oldProfitStartCol + 2).getValue();
+      savedProfitData.push([square, other]);
+    }
+  }
+
+  // Clear all three old tables, including the profit and net titles in row 1. A
+  // leftover title would be mistaken for the real table's position.
   sheet.getRange(2, 1, 14, totalCols).clear();
+  sheet.getRange(1, 2, 1, totalCols - 1).clear();
 
   // Rebuild header row 2
   const newHeaders = ['Month', ...CATEGORIES, 'TOTAL'];
@@ -1190,7 +1281,7 @@ function regenerateSheetCategories() {
 
     for (let j = 0; j < CATEGORIES.length; j++) {
       const cat = CATEGORIES[j];
-      const value = surviving.includes(cat) ? (savedData[month][cat] || 0) : 0;
+      const value = savedData[month][cat] || 0;
       sheet.getRange(row, 2 + j).setValue(value).setNumberFormat('$#,##0.00');
     }
 
@@ -1215,59 +1306,16 @@ function regenerateSheetCategories() {
       .setBackground('#FBBC04');
   }
 
-  // Clear orphaned columns between end of new expenses table and wherever profit table starts
-  // (or to totalCols if no profit table). This removes stale expense columns without
-  // touching the profit table data we're about to relocate.
-  const newTableWidth = newHeaders.length;
-
-  // Find profit table's current column by scanning row 1 for "PROFIT"
-  let oldProfitStartCol = -1;
-  const row1Values = sheet.getRange(1, 1, 1, totalCols).getValues()[0];
-  for (let c = 0; c < row1Values.length; c++) {
-    if (row1Values[c] && row1Values[c].toString().includes('PROFIT')) {
-      oldProfitStartCol = c + 1; // 1-based
-      break;
-    }
-  }
-
-  // Save profit table data (Square + Other, rows 3-14) before clearing
-  const savedProfitData = []; // array of [square, other] per month
-  let hasProfitTable = oldProfitStartCol !== -1;
-  if (hasProfitTable) {
-    for (let i = 0; i < MONTHS.length; i++) {
-      const row = 3 + i;
-      const square = sheet.getRange(row, oldProfitStartCol + 1).getValue();
-      const other = sheet.getRange(row, oldProfitStartCol + 2).getValue();
-      savedProfitData.push([square, other]);
-    }
-  }
-
-  // Find net results table's current column (for clearing)
-  let oldNetStartCol = -1;
-  for (let c = 0; c < row1Values.length; c++) {
-    if (row1Values[c] && row1Values[c].toString().includes('NET')) {
-      oldNetStartCol = c + 1;
-      break;
-    }
-  }
-
-  // Clear everything to the right of the new expenses table through the old tables
-  const clearFrom = newTableWidth + 1;
-  const clearWidth = totalCols - newTableWidth;
-  if (clearWidth > 0) {
-    sheet.getRange(1, clearFrom, 15, clearWidth).clear();
-  }
-
   // Restore borders on main summary table
-  sheet.getRange(2, 1, 14, newTableWidth).setBorder(true, true, true, true, true, true);
+  sheet.getRange(2, 1, 14, newHeaders.length).setBorder(true, true, true, true, true, true);
 
-  // Re-place profit table at its new correct column (based on new CATEGORIES.length)
+  // Re-place profit table at its new correct column
   if (hasProfitTable) {
     const year = sheet.getName();
     addProfitTableToSheet(sheet, year);
 
     // Restore the saved Square + Other values (addProfitTableToSheet writes 0s)
-    const newProfitStartCol = CATEGORIES.length + 5; // same formula as addProfitTableToSheet
+    const newProfitStartCol = getExpenseTotalColumn(sheet) + 3; // same formula as addProfitTableToSheet
     for (let i = 0; i < MONTHS.length; i++) {
       const row = 3 + i;
       sheet.getRange(row, newProfitStartCol + 1).setValue(savedProfitData[i][0]).setNumberFormat('$#,##0.00');
@@ -1275,15 +1323,10 @@ function regenerateSheetCategories() {
     }
 
     // Re-place net results table if it existed
-    if (oldNetStartCol !== -1) {
+    if (row1Values.some(v => v && v.toString().includes('NET'))) {
       addNetResultsTableToSheet(sheet, year);
     }
   }
-
-  // Refresh the category dropdown in the manual entries log
-  refreshManualLogValidation(sheet);
-
-  ui.alert('Done', `Categories regenerated.\n\nKept: ${surviving.join(', ') || 'none'}\nAdded: ${added.join(', ') || 'none'}\nRemoved: ${dropped.join(', ') || 'none'}`, ui.ButtonSet.OK);
 }
 
 /**
