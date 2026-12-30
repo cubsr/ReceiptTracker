@@ -13,6 +13,7 @@ function onOpen() {
     .addItem('Add Profit Table', 'addProfitTable')
     .addItem('Add Net Results Table', 'addNetResultsTable')
     .addItem('Add Manual Entries Log (Migration)', 'addManualEntriesLogToSheet')
+    .addItem('Switch Totals to Formulas', 'switchTotalsToFormulas')
     .addItem('Create Receipts Folder', 'createReceiptsFolderAndGetId')
     .addToUi();
   if (!debugFlag) {return;}
@@ -30,6 +31,8 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
                 'July', 'August', 'September', 'October', 'November', 'December'];
 
 const MANUAL_LOG_START_COL = 9; // Column I — manual entries log (to the right of the transaction log)
+
+const APPLIED_COLOR = '#b7e1cd'; // marks manual entries already added to a stored total
 
 const LOCK_WAIT_MS = 30000; // how long a write waits for another receipt or menu action to finish
 
@@ -144,6 +147,14 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
     
+    const date = parseReceiptDate(params.date);
+    if (isNaN(date.getTime())) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: 'Date must be in yyyy-mm-dd format'
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+    
     // Normalize and validate category
     const inputCategory = params.category.toLowerCase().trim();
     let category;
@@ -175,7 +186,23 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
     
-    // One receipt at a time from here: the summary update reads a cell, then writes it
+    // Upload photos before taking the lock, so a slow upload doesn't hold up other receipts
+    const photos = Array.isArray(params.photosBase64) && params.photosBase64.length > 0
+      ? params.photosBase64
+      : (params.photoBase64 ? [params.photoBase64] : []); // Backward compatibility - single photo
+    let fileLinks = [];
+    if (photos.length > 0) {
+      try {
+        fileLinks = uploadPhotosToDrive(photos, date, category);
+      } catch (error) {
+        return ContentService.createTextOutput(JSON.stringify({
+          success: false,
+          error: 'Failed to upload photos: ' + error.toString()
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+    }
+    
+    // One receipt at a time from here: two at once would pick the same empty row
     if (!lock.tryLock(LOCK_WAIT_MS)) {
       return ContentService.createTextOutput(JSON.stringify({
         success: false,
@@ -183,40 +210,6 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // Upload photos to Google Drive if provided
-    let fileLinks = [];
-    if (params.photosBase64 && Array.isArray(params.photosBase64) && params.photosBase64.length > 0) {
-      try {
-        fileLinks = uploadPhotosToDrive(
-          params.photosBase64,
-          params.date,
-          category,
-          userName
-        );
-      } catch (error) {
-        return ContentService.createTextOutput(JSON.stringify({
-          success: false,
-          error: 'Failed to upload photos: ' + error.toString()
-        })).setMimeType(ContentService.MimeType.JSON);
-      }
-    } else if (params.photoBase64) {
-      // Backward compatibility - single photo
-      try {
-        const singleLink = uploadPhotoToDrive(
-          params.photoBase64,
-          params.date,
-          category,
-          userName
-        );
-        fileLinks = [singleLink];
-      } catch (error) {
-        return ContentService.createTextOutput(JSON.stringify({
-          success: false,
-          error: 'Failed to upload photo: ' + error.toString()
-        })).setMimeType(ContentService.MimeType.JSON);
-      }
-    }
-    
     // Add to spreadsheet
     const result = addReceipt(
       params.date,
@@ -228,7 +221,6 @@ function doPost(e) {
     SpreadsheetApp.flush(); // commit before the lock is released
     
     // Create user-friendly success message
-    const date = parseReceiptDate(params.date);
     const month = MONTHS[date.getMonth()];
     const year = date.getFullYear();
     const friendlyDate = `${month} ${date.getDate()}, ${year}`;
@@ -268,76 +260,88 @@ function doPost(e) {
 }
 
 /**
- * Uploads multiple photos to Google Drive in organized folder structure
+ * Uploads photos to the month's Drive folder and returns their links. Photos
+ * have the same sharing as the Receipts folder.
  */
-function uploadPhotosToDrive(photosBase64, dateString, category, userName) {
-  const fileLinks = [];
+function uploadPhotosToDrive(photosBase64, date, category) {
+  const folder = getMonthFolder(date);
+  const timestamp = Utilities.formatDate(date, 'America/Chicago', 'yyyy-MM-dd_HH-mm-ss');
   
-  photosBase64.forEach((base64Data, index) => {
+  return photosBase64.map((base64Data, index) => {
     try {
-      const fileLink = uploadPhotoToDrive(base64Data, dateString, category, userName, index);
-      fileLinks.push(fileLink);
+      const suffix = index > 0 ? `_${index + 1}` : '';
+      const blob = Utilities.newBlob(
+        Utilities.base64Decode(base64Data),
+        'image/jpeg',
+        `receipt_${category}_${timestamp}${suffix}.jpg`
+      );
+      return folder.createFile(blob).getUrl();
     } catch (error) {
       Logger.log(`Error uploading photo ${index + 1}: ${error.toString()}`);
       throw new Error(`Failed to upload photo ${index + 1}: ${error.toString()}`);
     }
   });
-  
-  return fileLinks;
 }
 
 /**
- * Uploads photo to Google Drive in organized folder structure
+ * Returns the Receipts/year/month folder for a date. Folder IDs are remembered
+ * in Script Properties, because finding folders by name is slow.
  */
-function uploadPhotoToDrive(base64Data, dateString, category, userName, photoIndex = 0) {
-  const date = parseReceiptDate(dateString);
-  const year = date.getFullYear();
-  const month = MONTHS[date.getMonth()];
-  
-  // Get or create root Receipts folder
-  let rootFolder;
+function getMonthFolder(date) {
+  const key = `${date.getFullYear()}-${date.getMonth() + 1}`;
   const properties = PropertiesService.getScriptProperties();
-  const folderId = properties.getProperty('RECEIPTS_FOLDER_ID');
-  if (!folderId) {
-    // First upload: create the folder and remember it for later uploads
-    rootFolder = DriveApp.createFolder('Receipts');
-    properties.setProperty('RECEIPTS_FOLDER_ID', rootFolder.getId());
-  } else {
+  
+  // Remembered IDs only apply to the Receipts folder they were found in
+  const readSaved = () => {
+    const { RECEIPTS_FOLDER_ID: rootId, MONTH_FOLDER_IDS: json } = properties.getProperties();
+    const saved = JSON.parse(json || '{}');
+    return { rootId, months: rootId && saved.root === rootId ? saved.months : {} };
+  };
+  
+  const savedId = readSaved().months[key];
+  if (savedId) {
     try {
-      rootFolder = DriveApp.getFolderById(folderId);
+      return DriveApp.getFolderById(savedId);
     } catch (e) {
-      // Saved ID can't be opened. Keep it, since the failure may be temporary
-      rootFolder = DriveApp.createFolder('Receipts');
-      Logger.log('Could not open RECEIPTS_FOLDER_ID. Created Receipts folder. ID: ' + rootFolder.getId());
+      Logger.log(`Saved folder for ${key} can't be opened, looking it up again`);
     }
   }
   
-  // Get or create year folder
-  const yearFolderName = year.toString();
-  let yearFolder = getOrCreateFolder(rootFolder, yearFolderName);
-  
-  // Get or create month folder
-  let monthFolder = getOrCreateFolder(yearFolder, month);
-  
-  // Create filename with timestamp
-  const timestamp = Utilities.formatDate(date, 'America/Chicago', 'yyyy-MM-dd_HH-mm-ss');
-  const filename = photoIndex > 0 
-    ? `receipt_${category}_${timestamp}_${photoIndex + 1}.jpg`
-    : `receipt_${category}_${timestamp}.jpg`;
-  
-  // Decode base64 and create file
-  const blob = Utilities.newBlob(
-    Utilities.base64Decode(base64Data),
-    'image/jpeg',
-    filename
-  );
-  
-  const file = monthFolder.createFile(blob);
-  
-  // Make file accessible via link
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-  
-  return file.getUrl();
+  // Lock so two uploads can't both create the same folder
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) {
+    throw new Error('Another receipt is being saved. Please try again in a moment.');
+  }
+  try {
+    let { rootId, months } = readSaved();
+    let rootFolder;
+    let remember = true;
+    if (!rootId) {
+      // First upload: create the folder and remember it for later uploads
+      rootFolder = DriveApp.createFolder('Receipts');
+      rootId = rootFolder.getId();
+      properties.setProperty('RECEIPTS_FOLDER_ID', rootId);
+    } else {
+      try {
+        rootFolder = DriveApp.getFolderById(rootId);
+      } catch (e) {
+        // Saved ID can't be opened. Keep it, since the failure may be temporary
+        rootFolder = DriveApp.createFolder('Receipts');
+        remember = false;
+        Logger.log('Could not open RECEIPTS_FOLDER_ID. Created Receipts folder. ID: ' + rootFolder.getId());
+      }
+    }
+    
+    const yearFolder = getOrCreateFolder(rootFolder, date.getFullYear().toString());
+    const monthFolder = getOrCreateFolder(yearFolder, MONTHS[date.getMonth()]);
+    if (remember) {
+      months[key] = monthFolder.getId();
+      properties.setProperty('MONTH_FOLDER_IDS', JSON.stringify({ root: rootId, months }));
+    }
+    return monthFolder;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
@@ -368,104 +372,155 @@ function addReceipt(dateString, category, amount, fileLinks, userName) {
     sheet = createYearSheet(ss, year);
   }
   
-  // Check if category exists in sheet, add if new
-  const categoryReady = ensureCategoryExists(sheet, category);
-  if (!categoryReady) {
-    // Category doesn't exist and can't be added (past year sheet)
-    if (!getExpenseCategories(sheet).includes(category)) {
-      throw new Error(`Category "${category}" does not exist in the ${year} sheet. Past year sheets cannot have new categories added.`);
-    }
-  }
+  const categoryCol = findOrAddCategoryColumn(sheet, category);
 
-  // Add transaction to log
+  // Formula totals update themselves. A sheet that hasn't been switched to
+  // formulas needs its stored total updated here. Read it before writing to the
+  // log: a read after a write makes the script wait for the sheet to catch up.
+  const totalCell = sheet.getRange(3 + date.getMonth(), categoryCol);
+  const isStoredTotal = !isFormulaTotal(totalCell);
+  const storedTotal = isStoredTotal ? totalCell.getValue() || 0 : 0;
+
   addTransaction(sheet, date, month, category, amount, fileLinks, userName);
-
-  // Update monthly summary table
-  updateMonthlySummary(sheet, month, category, amount);
+  if (isStoredTotal) {
+    totalCell.setValue(storedTotal + amount);
+  }
 
   return `Receipt logged: ${category} - $${amount} for ${month} ${year}`;
 }
 
 /**
- * Ensures a category exists in the sheet, adds it if it doesn't.
- * Returns true if the category exists (or was added), false if blocked (past year).
+ * Returns the column of a category in the summary table, adding the column if
+ * needed. Throws if the category is new and the sheet is for a past year.
  */
-function ensureCategoryExists(sheet, category) {
+function findOrAddCategoryColumn(sheet, category) {
+  // Ignore case, as SUMIFS does: separate "ATM Fees" and "Atm Fees" columns
+  // would each count the receipts of both
+  const categories = getExpenseCategories(sheet);
+  const index = categories.findIndex(c => c.toString().toLowerCase() === category.toLowerCase());
+  if (index !== -1) {
+    return index + 2; // Categories start at column B
+  }
+
   // Only add new categories to current year and future sheets
   const sheetYear = parseInt(sheet.getName());
-  const currentYear = new Date().getFullYear();
-  if (!isNaN(sheetYear) && sheetYear < currentYear) {
-    Logger.log(`Category "${category}" not added to past year sheet ${sheetYear}`);
-    return false;
+  if (!isNaN(sheetYear) && sheetYear < new Date().getFullYear()) {
+    throw new Error(`Category "${category}" does not exist in the ${sheetYear} sheet. Past year sheets cannot have new categories added.`);
   }
 
-  // Get current categories from header row (row 2)
-  const headerRow = 2;
-  const headerRange = sheet.getRange(headerRow, 1, 1, sheet.getLastColumn());
-  const headers = headerRange.getValues()[0];
+  // Insert the new column just before TOTAL
+  const col = categories.length + 2;
+  const usesFormulas = usesFormulaTotals(sheet);
+  sheet.insertColumnBefore(col);
+  sheet.getRange(2, col).setValue(category)
+    .setFontWeight('bold')
+    .setBackground('#34A853')
+    .setFontColor('white');
 
-  // Check if category already exists
-  const categoryExists = getExpenseCategories(sheet).includes(category);
-
-  if (!categoryExists) {
-    // Find the column before TOTAL (last column)
-    const totalColumn = headers.indexOf('TOTAL');
-    const insertColumn = totalColumn > -1 ? totalColumn : headers.length;
-
-    // Insert new column for the category
-    sheet.insertColumnBefore(insertColumn + 1);
-
-    // Add category header in main summary
-    sheet.getRange(headerRow, insertColumn + 1).setValue(category)
-      .setFontWeight('bold')
-      .setBackground('#34A853')
-      .setFontColor('white');
-
-    // Initialize all month rows with 0 for this category
-    const firstMonthRow = 3;
-    const lastMonthRow = firstMonthRow + MONTHS.length - 1;
-
-    for (let row = firstMonthRow; row <= lastMonthRow; row++) {
-      sheet.getRange(row, insertColumn + 1).setValue(0).setNumberFormat('$#,##0.00');
-    }
-
-    // Update annual total row
-    const annualTotalRow = lastMonthRow + 1;
-    const colLetter = columnToLetter(insertColumn + 1);
-    const formula = `=SUM(${colLetter}${firstMonthRow}:${colLetter}${lastMonthRow})`;
-    sheet.getRange(annualTotalRow, insertColumn + 1).setFormula(formula)
-      .setNumberFormat('$#,##0.00')
-      .setFontWeight('bold')
-      .setBackground('#FBBC04');
-
-    // Update TOTAL column formulas to include new category
-    updateTotalFormulas(sheet, insertColumn + 1);
-
-    Logger.log(`Added new category "${category}" to sheet`);
+  sheet.getRange(3, col, MONTHS.length, 1).setNumberFormat('$#,##0.00');
+  if (usesFormulas) {
+    writeTotalFormulas(sheet, col, 1);
+  } else {
+    sheet.getRange(3, col, MONTHS.length, 1).setValues(MONTHS.map(() => [0]));
   }
-  return true;
+
+  // Annual total
+  const colLetter = columnToLetter(col);
+  sheet.getRange(15, col).setFormula(`=SUM(${colLetter}3:${colLetter}14)`)
+    .setNumberFormat('$#,##0.00')
+    .setFontWeight('bold')
+    .setBackground('#FBBC04');
+
+  updateTotalFormulas(sheet, col + 1);
+
+  Logger.log(`Added new category "${category}" to sheet`);
+  return col;
 }
 
 /**
- * Updates TOTAL column formulas to include all categories
+ * Rewrites the TOTAL column (12 months and annual total) to include every
+ * category column before it.
  */
-function updateTotalFormulas(sheet, newCategoryColumn) {
-  const headerRow = 2;
-  const headers = sheet.getRange(headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
-  const totalColumn = headers.indexOf('TOTAL') + 1;
-  
-  if (totalColumn > 0) {
-    const firstMonthRow = 3;
-    const lastMonthRow = firstMonthRow + MONTHS.length;
-    
-    // Update monthly totals
-    for (let row = firstMonthRow; row <= lastMonthRow; row++) {
-      const startCol = 2; // First category column
-      const endCol = totalColumn - 1; // Column before TOTAL
-      const formula = `=SUM(B${row}:${String.fromCharCode(65 + endCol - 1)}${row})`;
-      sheet.getRange(row, totalColumn).setFormula(formula);
-    }
+function updateTotalFormulas(sheet, totalCol) {
+  const lastCategory = columnToLetter(totalCol - 1);
+  const formulas = [];
+  for (let row = 3; row <= 15; row++) {
+    formulas.push([`=SUM(B${row}:${lastCategory}${row})`]);
   }
+  sheet.getRange(3, totalCol, formulas.length, 1).setFormulas(formulas);
+}
+
+/**
+ * True if a summary cell adds up the logs itself.
+ */
+function isFormulaTotal(cell) {
+  return cell.getFormula().includes('SUMIFS');
+}
+
+/**
+ * True if the sheet's totals are formulas. Sheets made before formula totals
+ * hold stored numbers until switchTotalsToFormulas is run on them.
+ */
+function usesFormulaTotals(sheet) {
+  return sheet.getRange(3, 2, MONTHS.length, 1).getFormulas()
+    .some(([formula]) => formula.includes('SUMIFS'));
+}
+
+/**
+ * Returns the ranges the totals add up, as absolute references down to the last
+ * row. They start at the log's header row so that a row inserted above the
+ * first entry is still counted.
+ */
+function getLogReferences(sheet) {
+  const headerRow = findTransactionLogStartRow(sheet) - 1;
+  const manual = findManualLogColumns(sheet);
+  const reference = col => `$${columnToLetter(col)}$${headerRow}:$${columnToLetter(col)}`;
+  return {
+    month: reference(2),
+    category: reference(3),
+    amount: reference(4),
+    manualDate: reference(manual.date),
+    manualCategory: reference(manual.category),
+    manualAmount: reference(manual.amount)
+  };
+}
+
+/**
+ * Fills summary columns with formulas that add up the transaction log and the
+ * manual entries log for each month and category.
+ */
+function writeTotalFormulas(sheet, firstCol, columnCount) {
+  const log = getLogReferences(sheet);
+  const year = sheet.getName();
+  const formulas = MONTHS.map((month, i) => {
+    const row = [];
+    for (let col = firstCol; col < firstCol + columnCount; col++) {
+      const category = `${columnToLetter(col)}$2`;
+      row.push(
+        `=SUMIFS(${log.amount},${log.month},$A${3 + i},${log.category},${category})` +
+        `+SUMIFS(${log.manualAmount},${log.manualCategory},${category},` +
+        `${log.manualDate},">="&DATE(${year},${i + 1},1),${log.manualDate},"<"&DATE(${year},${i + 2},1))`
+      );
+    }
+    return row;
+  });
+  sheet.getRange(3, firstCol, MONTHS.length, columnCount).setFormulas(formulas);
+}
+
+/**
+ * Adds a warning below the summary table that shows only when the logs hold
+ * money the totals don't, such as an entry with a misspelled category.
+ * It stays out of column A, which every receipt reads to find the next row.
+ */
+function writeTotalsCheck(sheet) {
+  if (findTransactionLogStartRow(sheet) - 2 <= 16) return; // no free row 16 in this layout
+  const log = getLogReferences(sheet);
+  const total = `${columnToLetter(getExpenseTotalColumn(sheet))}15`;
+  const difference = `SUM(${log.amount})+SUM(${log.manualAmount})-${total}`;
+  sheet.getRange(16, 2)
+    .setFormula(`=IF(ABS(${difference})<0.005,"","Logs and totals differ by "&TEXT(${difference},"$#,##0.00")&". Check categories, dates and typed-over totals.")`)
+    .setFontWeight('bold')
+    .setFontColor('#CC0000');
 }
 
 /**
@@ -526,8 +581,7 @@ function createManualEntriesLog(sheet, year) {
  */
 function refreshManualLogValidation(sheet) {
   const firstDataRow = findTransactionLogStartRow(sheet);
-  const manualStartCol = findManualLogStartCol(sheet);
-  const catRange = sheet.getRange(firstDataRow, manualStartCol + 1, 200, 1);
+  const catRange = sheet.getRange(firstDataRow, findManualLogColumns(sheet).category, 200, 1);
   const catRule = SpreadsheetApp.newDataValidation()
     .requireValueInList(CATEGORIES, true)
     .setAllowInvalid(true)
@@ -553,16 +607,13 @@ function columnToLetter(col) {
  *
  * SHEET LAYOUT:
  * Rows 1-15:  Monthly Summary Table (title, headers, 12 months, annual total)
- * Row 16:     Blank row for spacing
+ * Row 16:     Blank, or a warning when the logs and totals differ
  * Row 17:     Transaction Log title (col A) | Manual Entries title (col I)
  * Row 18:     TX log headers (cols A-G)     | Manual log headers  (cols I-M)
  * Row 19+:    Transaction entries            | Manual entry rows
  */
 function createYearSheet(spreadsheet, year) {
   const sheet = spreadsheet.insertSheet(year.toString());
-
-  // Create Monthly Summary Table (rows 1-15)
-  createMonthlySummaryTable(sheet, year);
 
   // Transaction Log header (cols A-G, rows 17-18)
   sheet.getRange(17, 1).setValue('TRANSACTION LOG - ' + year)
@@ -573,6 +624,11 @@ function createYearSheet(spreadsheet, year) {
 
   // Manual Entries Log (cols I-M, same rows 17-18+)
   createManualEntriesLog(sheet, year);
+
+  // Monthly Summary Table (rows 1-15). Comes last because its formulas point at the logs
+  createMonthlySummaryTable(sheet, year);
+  writeTotalFormulas(sheet, 2, CATEGORIES.length);
+  writeTotalsCheck(sheet);
 
   // Freeze rows through transaction log header
   sheet.setFrozenRows(18);
@@ -592,56 +648,43 @@ function createYearSheet(spreadsheet, year) {
 }
 
 /**
- * Creates the monthly summary table with categories
+ * Draws the monthly summary table from the CATEGORIES array. The caller fills
+ * in the category cells.
  */
 function createMonthlySummaryTable(sheet, year) {
-  const startRow = 1; // Now at the top of the sheet!
-  
   // Title
-  sheet.getRange(startRow, 1).setValue('MONTHLY SPENDING BY CATEGORY - ' + year)
+  sheet.getRange(1, 1).setValue('MONTHLY SPENDING BY CATEGORY - ' + year)
     .setFontWeight('bold').setFontSize(14).setBackground('#E8F0FE');
   
   // Headers
   const headers = ['Month', ...CATEGORIES, 'TOTAL'];
-  sheet.getRange(startRow + 1, 1, 1, headers.length)
+  const totalCol = headers.length;
+  sheet.getRange(2, 1, 1, headers.length)
     .setValues([headers])
     .setFontWeight('bold')
     .setBackground('#34A853')
     .setFontColor('white');
   
   // Month rows
-  for (let i = 0; i < MONTHS.length; i++) {
-    const row = startRow + 2 + i;
-    sheet.getRange(row, 1).setValue(MONTHS[i]);
-    
-    // Initialize category columns with 0
-    for (let j = 0; j < CATEGORIES.length; j++) {
-      sheet.getRange(row, 2 + j).setValue(0).setNumberFormat('$#,##0.00');
-    }
-    
-    // Total formula
-    const totalFormula = `=SUM(B${row}:${String.fromCharCode(65 + CATEGORIES.length)}${row})`;
-    sheet.getRange(row, 2 + CATEGORIES.length).setFormula(totalFormula)
-      .setNumberFormat('$#,##0.00').setFontWeight('bold');
-  }
+  sheet.getRange(3, 1, MONTHS.length, 1).setValues(MONTHS.map(month => [month]));
+  sheet.getRange(3, 2, MONTHS.length, headers.length - 1).setNumberFormat('$#,##0.00');
+  sheet.getRange(3, totalCol, MONTHS.length, 1).setFontWeight('bold');
   
   // Annual totals row
-  const totalRow = startRow + 2 + MONTHS.length;
-  sheet.getRange(totalRow, 1).setValue('ANNUAL TOTAL').setFontWeight('bold');
-  
-  for (let j = 0; j < CATEGORIES.length + 1; j++) {
-    const col = 2 + j;
-    const colLetter = String.fromCharCode(65 + col - 1);
-    const formula = `=SUM(${colLetter}${startRow + 2}:${colLetter}${totalRow - 1})`;
-    sheet.getRange(totalRow, col).setFormula(formula)
-      .setNumberFormat('$#,##0.00')
-      .setFontWeight('bold')
-      .setBackground('#FBBC04');
-  }
+  sheet.getRange(15, 1).setValue('ANNUAL TOTAL').setFontWeight('bold');
+  const annualFormulas = CATEGORIES.map((category, j) => {
+    const colLetter = columnToLetter(2 + j);
+    return `=SUM(${colLetter}3:${colLetter}14)`;
+  });
+  sheet.getRange(15, 2, 1, CATEGORIES.length).setFormulas([annualFormulas]);
+  sheet.getRange(15, 2, 1, headers.length - 1)
+    .setNumberFormat('$#,##0.00')
+    .setFontWeight('bold')
+    .setBackground('#FBBC04');
+  updateTotalFormulas(sheet, totalCol);
   
   // Format the table
-  const tableRange = sheet.getRange(startRow + 1, 1, MONTHS.length + 2, headers.length);
-  tableRange.setBorder(true, true, true, true, true, true);
+  sheet.getRange(2, 1, MONTHS.length + 2, headers.length).setBorder(true, true, true, true, true, true);
 }
 
 /**
@@ -1001,13 +1044,11 @@ function insertTransaction() {
  * new layout (tx log at row 32, data at 34) by scanning for the title.
  */
 function findTransactionLogStartRow(sheet) {
-  for (let row = 15; row < 50; row++) {
-    const val = sheet.getRange(row, 1).getValue();
-    if (val && val.toString().startsWith('TRANSACTION LOG')) {
-      return row + 2; // title row + header row + 1 = first data row
-    }
-  }
-  return 19; // fallback: original layout (tx log title at row 17, data at row 19)
+  const index = sheet.getRange(15, 1, 35, 1).getValues()
+    .findIndex(([value]) => value.toString().startsWith('TRANSACTION LOG'));
+  return index === -1
+    ? 19 // fallback: original layout (tx log title at row 17, data at row 19)
+    : 15 + index + 2; // title row + header row + 1 = first data row
 }
 
 /**
@@ -1017,76 +1058,82 @@ function findTransactionLogStartRow(sheet) {
  */
 function findManualLogStartCol(sheet) {
   const titleRow = findTransactionLogStartRow(sheet) - 2;
-  const lastCol = sheet.getLastColumn();
-  for (let col = 2; col <= lastCol; col++) {
-    const val = sheet.getRange(titleRow, col).getValue();
-    if (val && val.toString().startsWith('MANUAL ENTRIES')) {
-      return col;
-    }
-  }
-  return MANUAL_LOG_START_COL; // fallback to constant if log not yet created
+  const index = sheet.getRange(titleRow, 1, 1, sheet.getLastColumn()).getValues()[0]
+    .findIndex(value => value.toString().startsWith('MANUAL ENTRIES'));
+  return index === -1 ? MANUAL_LOG_START_COL : index + 1;
+}
+
+/**
+ * Returns the Date, Category and Amount columns of the manual entries log. They
+ * aren't always side by side: when the summary table is wide enough to reach
+ * over this log, adding a category inserts a column inside it.
+ */
+function findManualLogColumns(sheet) {
+  const startCol = findManualLogStartCol(sheet);
+  const headerRow = findTransactionLogStartRow(sheet) - 1;
+  const width = Math.max(sheet.getLastColumn() - startCol + 1, 5);
+  const headers = sheet.getRange(headerRow, startCol, 1, width).getValues()[0];
+  const find = (name, usualOffset) => {
+    const offset = headers.indexOf(name);
+    return startCol + (offset === -1 ? usualOffset : offset);
+  };
+  return { date: startCol, category: find('Category', 1), amount: find('Amount', 2) };
 }
 
 /**
  * Adds a transaction to the log
  */
 function addTransaction(sheet, date, month, category, amount, fileLinks, userName) {
-  // Find the next empty row in transaction log (dynamic for old/new layout)
-  let lastRow = findTransactionLogStartRow(sheet);
-  while (sheet.getRange(lastRow, 1).getValue() !== '') {
-    lastRow++;
-    if (lastRow > 10000) break; // Safety check
+  // Read column A once to find both the log and its next empty row. Reading row
+  // by row gets slower with every receipt.
+  const firstRow = 15;
+  const maxRows = sheet.getMaxRows();
+  const columnA = sheet.getRange(firstRow, 1, maxRows - firstRow + 1, 1).getValues();
+  const titleIndex = columnA.findIndex(([value]) => value.toString().startsWith('TRANSACTION LOG'));
+  let index = titleIndex === -1 ? 19 - firstRow : titleIndex + 2;
+  while (index < columnA.length && columnA[index][0] !== '') {
+    index++;
+  }
+  const row = firstRow + index;
+  if (row > maxRows) {
+    sheet.insertRowsAfter(maxRows, 500);
   }
   
   // Format date
   const dateFormatted = Utilities.formatDate(date, Session.getScriptTimeZone(), 'MM/dd/yyyy');
   
-  // Create display text for multiple photos
-  let photoDisplay = '';
-  if (fileLinks && fileLinks.length > 0) {
-    if (fileLinks.length === 1) {
-      photoDisplay = 'View Receipt';
-    } else {
-      photoDisplay = `View ${fileLinks.length} Photos`;
-    }
-  }
-  
   // Add the transaction
-  sheet.getRange(lastRow, 1, 1, 6).setValues([[
+  const links = fileLinks || [];
+  sheet.getRange(row, 1, 1, 6).setValues([[
     dateFormatted,
     month,
     category,
     amount,
-    photoDisplay,
+    links.length === 1 ? `=HYPERLINK("${links[0]}", "View Receipt")` : '',
     userName
   ]]);
   
   // Format amount as currency
-  sheet.getRange(lastRow, 4).setNumberFormat('$#,##0.00');
+  sheet.getRange(row, 4).setNumberFormat('$#,##0.00');
   
-  // Make links clickable if provided
-  if (fileLinks && fileLinks.length > 0) {
-    if (fileLinks.length === 1) {
-      // Single photo - direct link
-      sheet.getRange(lastRow, 5).setFormula(`=HYPERLINK("${fileLinks[0]}", "View Receipt")`);
-    } else {
-      // Multiple photos - a cell can't hold several HYPERLINK formulas, so link
-      // each "Photo N" label with rich text instead
-      const labels = fileLinks.map((link, index) => `Photo ${index + 1}`);
-      const richText = SpreadsheetApp.newRichTextValue().setText(labels.join(', '));
-      let start = 0;
-      fileLinks.forEach((link, index) => {
-        const end = start + labels[index].length;
-        richText.setLinkUrl(start, end, link);
-        start = end + 2; // skip the ', ' separator
-      });
-      sheet.getRange(lastRow, 5).setRichTextValue(richText.build());
-    }
+  if (links.length > 1) {
+    // Multiple photos - a cell can't hold several HYPERLINK formulas, so link
+    // each "Photo N" label with rich text instead
+    const labels = links.map((link, index) => `Photo ${index + 1}`);
+    const richText = SpreadsheetApp.newRichTextValue().setText(labels.join(', '));
+    let start = 0;
+    links.forEach((link, index) => {
+      const end = start + labels[index].length;
+      richText.setLinkUrl(start, end, link);
+      start = end + 2; // skip the ', ' separator
+    });
+    sheet.getRange(row, 5).setRichTextValue(richText.build());
   }
 }
 
 /**
- * Updates the monthly summary table
+ * Adds an amount to a stored total in the monthly summary table. Does nothing
+ * if the total is a formula, which already counts the logs.
  */
 function updateMonthlySummary(sheet, month, category, amount) {
   // Summary table starts at row 1, header at row 2, first month at row 3
@@ -1107,14 +1154,19 @@ function updateMonthlySummary(sheet, month, category, amount) {
   const row = firstMonthRow + monthIndex;
   const col = categoryIndex + 2; // Categories start at column B
   
+  const cell = sheet.getRange(row, col);
+  if (isFormulaTotal(cell)) return;
+  
   // Get current value and add new amount
-  const currentValue = sheet.getRange(row, col).getValue() || 0;
-  sheet.getRange(row, col).setValue(currentValue + parseFloat(amount));
+  const currentValue = cell.getValue() || 0;
+  cell.setValue(currentValue + parseFloat(amount));
 }
 
 /**
  * Reads unapplied rows from the manual entries log (cols I-M), confirms with
  * the user, applies each to the monthly summary, and marks the rows green.
+ * Only for sheets with stored totals: formula totals count manual entries as
+ * soon as they are typed.
  */
 function applyManualEntries() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1123,6 +1175,11 @@ function applyManualEntries() {
 
   if (!/^\d{4}$/.test(sheet.getName())) {
     ui.alert('Wrong Sheet', 'Navigate to a year sheet (e.g. "2026") first.', ui.ButtonSet.OK);
+    return;
+  }
+
+  if (usesFormulaTotals(sheet)) {
+    ui.alert('Already Counted', 'This sheet adds manual entries to the totals automatically.', ui.ButtonSet.OK);
     return;
   }
 
@@ -1154,7 +1211,7 @@ function applyManualEntries() {
 
     // Skip already-applied rows (marked green)
     const bg = sheet.getRange(row, manualStartCol).getBackground();
-    if (bg === '#b7e1cd') continue;
+    if (bg === APPLIED_COLOR) continue;
 
     const date = new Date(dateVal);
     if (isNaN(date.getTime())) continue;
@@ -1206,7 +1263,7 @@ function applyManualEntries() {
       }
       updateMonthlySummary(sheet, p.month, p.category, p.amount);
       // Mark row as applied with light green background
-      sheet.getRange(p.row, currentStartCol, 1, 5).setBackground('#b7e1cd');
+      sheet.getRange(p.row, currentStartCol, 1, 5).setBackground(APPLIED_COLOR);
       appliedCount++;
     }
   });
@@ -1217,6 +1274,191 @@ function applyManualEntries() {
     doneMsg += `\n\nSkipped, category not in the summary table: ${skipped.join(', ')}`;
   }
   ui.alert('Done', doneMsg, ui.ButtonSet.OK);
+}
+
+/**
+ * Replaces the stored totals on the active year sheet with formulas that add up
+ * the logs. Shows any totals that don't match the logs first, and can keep them
+ * by adding adjustment rows to the manual entries log.
+ */
+function switchTotalsToFormulas() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const ui = SpreadsheetApp.getUi();
+  const title = 'Switch Totals to Formulas';
+
+  if (!/^\d{4}$/.test(sheet.getName())) {
+    ui.alert('Wrong Sheet', 'Navigate to a year sheet (e.g. "2026") first.', ui.ButtonSet.OK);
+    return;
+  }
+  if (usesFormulaTotals(sheet)) {
+    ui.alert(title, 'This sheet already uses formulas.', ui.ButtonSet.OK);
+    return;
+  }
+  const titleRow = findTransactionLogStartRow(sheet) - 2;
+  const manualTitle = sheet.getRange(titleRow, findManualLogStartCol(sheet)).getValue();
+  if (!manualTitle.toString().startsWith('MANUAL ENTRIES')) {
+    ui.alert(title, 'Run Receipt Tracking → Add Manual Entries Log (Migration) first.', ui.ButtonSet.OK);
+    return;
+  }
+  const categories = getExpenseCategories(sheet);
+  const names = categories.map(c => c.toString().toLowerCase());
+  const duplicates = categories.filter((c, j) => names.indexOf(names[j]) !== j);
+  if (duplicates.length) {
+    ui.alert(title, `Two columns have the same category name, so receipts would be counted twice: ${duplicates.join(', ')}. Merge them first.`, ui.ButtonSet.OK);
+    return;
+  }
+
+  const stored = sheet.getRange(3, 2, MONTHS.length, categories.length).getValues();
+  const logs = sumLogs(sheet, categories);
+  const lines = [];
+  stored.forEach((row, i) => row.forEach((value, j) => {
+    if (centsBetween(value, logs.applied[i][j]) !== 0) {
+      lines.push(`${MONTHS[i]} / ${categories[j]}: table ${(Number(value) || 0).toFixed(2)}, logs ${logs.applied[i][j].toFixed(2)}`);
+    }
+  }));
+
+  const pendingNote = logs.pendingCount
+    ? `\n\n${logs.pendingCount} manual entr(ies) not yet added to the table will now be counted.`
+    : '';
+  let keepTotals = false;
+  if (lines.length) {
+    const shown = lines.slice(0, 15).join('\n') + (lines.length > 15 ? `\n...and ${lines.length - 15} more` : '');
+    const answer = ui.alert(
+      title,
+      `${lines.length} total(s) don't match the logs:\n\n${shown}${pendingNote}\n\n` +
+      'Yes: keep the table totals, by adding adjustment rows to the manual entries log.\n' +
+      'No: use the log amounts.\n' +
+      'Cancel: change nothing.',
+      ui.ButtonSet.YES_NO_CANCEL
+    );
+    if (answer !== ui.Button.YES && answer !== ui.Button.NO) return;
+    keepTotals = answer === ui.Button.YES;
+  } else {
+    const answer = ui.alert(title, `All totals match the logs.${pendingNote}\n\nSwitch to formulas?`, ui.ButtonSet.YES_NO);
+    if (answer !== ui.Button.YES) return;
+  }
+
+  let switched = false;
+  if (!runWithLock(ui, () => { switched = replaceTotalsWithFormulas(sheet, keepTotals); })) return;
+  ui.alert(title, switched
+    ? 'Done. Totals now update when you add, edit or delete a row in either log.'
+    : 'The formulas gave unexpected totals, so the old totals were put back. Nothing changed.', ui.ButtonSet.OK);
+}
+
+/**
+ * Whole cents between two amounts. Blank or text cells count as 0.
+ */
+function centsBetween(a, b) {
+  return Math.round(((Number(a) || 0) - (Number(b) || 0)) * 100);
+}
+
+/**
+ * Adds up both logs by [month][category], matching rows the way the SUMIFS
+ * totals do. Entries already added to the stored totals and manual entries
+ * still waiting to be added are kept apart.
+ */
+function sumLogs(sheet, categories) {
+  const names = categories.map(c => c.toString().toLowerCase());
+  const emptyGrid = () => MONTHS.map(() => categories.map(() => 0));
+  const applied = emptyGrid();
+  const pending = emptyGrid();
+  let pendingCount = 0;
+
+  const add = (grid, monthIndex, category, amount) => {
+    const j = names.indexOf(category.toString().toLowerCase());
+    if (monthIndex === -1 || j === -1 || typeof amount !== 'number') return false;
+    grid[monthIndex][j] += amount;
+    return true;
+  };
+
+  const firstRow = findTransactionLogStartRow(sheet);
+  const rowCount = sheet.getMaxRows() - firstRow + 1;
+  sheet.getRange(firstRow, 2, rowCount, 3).getValues().forEach(([month, category, amount]) => {
+    add(applied, MONTHS.indexOf(month), category, amount);
+  });
+
+  const manual = findManualLogColumns(sheet);
+  const manualRange = sheet.getRange(firstRow, manual.date, rowCount, manual.amount - manual.date + 1);
+  const colors = manualRange.getBackgrounds();
+  manualRange.getValues().forEach((row, i) => {
+    const dateValue = row[0];
+    const category = row[manual.category - manual.date];
+    const amount = row[manual.amount - manual.date];
+    const date = new Date(dateValue);
+    if (dateValue === '' || date.getFullYear().toString() !== sheet.getName()) return;
+    const isApplied = colors[i][0] === APPLIED_COLOR;
+    const counted = add(isApplied ? applied : pending, date.getMonth(), category, amount);
+    if (counted && !isApplied) pendingCount++;
+  });
+
+  return { applied, pending, pendingCount };
+}
+
+/**
+ * Writes the formulas, then checks what they add up to. Puts the old totals back
+ * and returns false if any result isn't what the logs say it should be.
+ */
+function replaceTotalsWithFormulas(sheet, keepTotals) {
+  const categories = getExpenseCategories(sheet);
+  const totals = sheet.getRange(3, 2, MONTHS.length, categories.length);
+  const oldValues = totals.getValues();
+  const oldFormulas = totals.getFormulas();
+  const logs = sumLogs(sheet, categories);
+
+  const adjustments = [];
+  const expected = oldValues.map((row, i) => row.map((value, j) => {
+    const difference = keepTotals ? centsBetween(value, logs.applied[i][j]) / 100 : 0;
+    if (difference !== 0) {
+      // Noon, so a time zone difference can't move it into the previous month
+      const date = new Date(Number(sheet.getName()), i, 1, 12);
+      adjustments.push({ date, category: categories[j], amount: difference, note: 'Adjustment: total before formulas' });
+    }
+    return logs.applied[i][j] + logs.pending[i][j] + difference;
+  }));
+
+  const adjustmentRange = adjustments.length ? appendManualEntries(sheet, adjustments) : null;
+  writeTotalFormulas(sheet, 2, categories.length);
+  SpreadsheetApp.flush();
+
+  const isCorrect = totals.getValues().every((row, i) => row.every((value, j) =>
+    typeof value === 'number' && centsBetween(value, expected[i][j]) === 0
+  ));
+  if (!isCorrect) {
+    totals.setValues(oldValues.map((row, i) => row.map((value, j) => oldFormulas[i][j] || value)));
+    if (adjustmentRange) adjustmentRange.clearContent();
+    return false;
+  }
+  writeTotalsCheck(sheet);
+  return true;
+}
+
+/**
+ * Adds { date, category, amount, note } rows below the last manual entry and
+ * returns their range.
+ */
+function appendManualEntries(sheet, entries) {
+  const firstRow = findTransactionLogStartRow(sheet);
+  const manual = findManualLogColumns(sheet);
+  const width = manual.amount - manual.date + 2; // through the Note column
+  const maxRows = sheet.getMaxRows();
+  const rows = sheet.getRange(firstRow, manual.date, maxRows - firstRow + 1, width).getValues();
+  let used = rows.length;
+  while (used > 0 && rows[used - 1].every(cell => cell === '')) {
+    used--;
+  }
+  const missingRows = firstRow + used + entries.length - 1 - maxRows;
+  if (missingRows > 0) {
+    sheet.insertRowsAfter(maxRows, missingRows);
+  }
+  const values = entries.map(entry => {
+    const row = new Array(width).fill('');
+    row[0] = entry.date;
+    row[manual.category - manual.date] = entry.category;
+    row[manual.amount - manual.date] = entry.amount;
+    row[width - 1] = entry.note;
+    return row;
+  });
+  return sheet.getRange(firstRow + used, manual.date, entries.length, width).setValues(values);
 }
 
 /**
@@ -1243,8 +1485,13 @@ function regenerateSheetCategories() {
 
   let confirmMsg = 'Reorganize the summary table to match the CATEGORIES array.\n\n';
   if (surviving.length) confirmMsg += `Keeping (data preserved): ${surviving.join(', ')}\n`;
-  if (added.length) confirmMsg += `Adding (fresh $0.00): ${added.join(', ')}\n`;
-  if (dropped.length) confirmMsg += `Removing (data will be lost): ${dropped.join(', ')}\n`;
+  if (usesFormulaTotals(sheet)) {
+    if (added.length) confirmMsg += `Adding: ${added.join(', ')}\n`;
+    if (dropped.length) confirmMsg += `Removing (entries stay in the logs but won't be counted): ${dropped.join(', ')}\n`;
+  } else {
+    if (added.length) confirmMsg += `Adding (fresh $0.00): ${added.join(', ')}\n`;
+    if (dropped.length) confirmMsg += `Removing (data will be lost): ${dropped.join(', ')}\n`;
+  }
   confirmMsg += '\nContinue?';
 
   const confirm = ui.alert('Regenerate Categories', confirmMsg, ui.ButtonSet.YES_NO);
@@ -1265,16 +1512,12 @@ function regenerateSheetCategories() {
 function rebuildSummaryTables(sheet) {
   const totalCols = sheet.getLastColumn();
 
-  // Capture main summary data keyed by [month][category]
+  // Capture the category totals
+  const usesFormulas = usesFormulaTotals(sheet);
   const sheetCategories = getExpenseCategories(sheet);
-  const savedData = {};
-  for (let i = 0; i < MONTHS.length; i++) {
-    const month = MONTHS[i];
-    savedData[month] = {};
-    sheetCategories.forEach((cat, j) => {
-      savedData[month][cat] = sheet.getRange(3 + i, 2 + j).getValue() || 0;
-    });
-  }
+  const oldTotals = sheet.getRange(3, 2, MONTHS.length, sheetCategories.length);
+  const oldValues = oldTotals.getValues();
+  const oldFormulas = oldTotals.getFormulas();
 
   // Find profit table's current column by scanning row 1 for "PROFIT"
   let oldProfitStartCol = -1;
@@ -1303,49 +1546,25 @@ function rebuildSummaryTables(sheet) {
   sheet.getRange(2, 1, 14, totalCols).clear();
   sheet.getRange(1, 2, 1, totalCols - 1).clear();
 
-  // Rebuild header row 2
-  const newHeaders = ['Month', ...CATEGORIES, 'TOTAL'];
-  sheet.getRange(2, 1, 1, newHeaders.length)
-    .setValues([newHeaders])
-    .setFontWeight('bold')
-    .setBackground('#34A853')
-    .setFontColor('white');
+  createMonthlySummaryTable(sheet, sheet.getName());
 
-  // Rebuild month rows 3-14
-  for (let i = 0; i < MONTHS.length; i++) {
-    const row = 3 + i;
-    const month = MONTHS[i];
-    sheet.getRange(row, 1).setValue(month);
-
-    for (let j = 0; j < CATEGORIES.length; j++) {
-      const cat = CATEGORIES[j];
-      const value = savedData[month][cat] || 0;
-      sheet.getRange(row, 2 + j).setValue(value).setNumberFormat('$#,##0.00');
-    }
-
-    // TOTAL formula
-    const totalCol = 2 + CATEGORIES.length;
-    const lastCatLetter = columnToLetter(totalCol - 1);
-    sheet.getRange(row, totalCol)
-      .setFormula(`=SUM(B${row}:${lastCatLetter}${row})`)
-      .setNumberFormat('$#,##0.00')
-      .setFontWeight('bold');
+  // Returns the number a category had, or '' if it is new or its total was a formula
+  const getOldNumber = (monthIndex, category) => {
+    const j = sheetCategories.indexOf(category);
+    return j === -1 || oldFormulas[monthIndex][j].includes('SUMIFS') ? '' : oldValues[monthIndex][j];
+  };
+  if (usesFormulas) {
+    writeTotalFormulas(sheet, 2, CATEGORIES.length);
+    writeTotalsCheck(sheet);
+    // A number typed over a formula stays as typed
+    MONTHS.forEach((month, i) => CATEGORIES.forEach((category, j) => {
+      const typed = getOldNumber(i, category);
+      if (typed !== '') sheet.getRange(3 + i, 2 + j).setValue(typed);
+    }));
+  } else {
+    sheet.getRange(3, 2, MONTHS.length, CATEGORIES.length)
+      .setValues(MONTHS.map((month, i) => CATEGORIES.map(category => getOldNumber(i, category) || 0)));
   }
-
-  // Rebuild annual total row (row 15)
-  sheet.getRange(15, 1).setValue('ANNUAL TOTAL').setFontWeight('bold');
-  for (let j = 0; j <= CATEGORIES.length; j++) {
-    const col = 2 + j;
-    const colLetter = columnToLetter(col);
-    sheet.getRange(15, col)
-      .setFormula(`=SUM(${colLetter}3:${colLetter}14)`)
-      .setNumberFormat('$#,##0.00')
-      .setFontWeight('bold')
-      .setBackground('#FBBC04');
-  }
-
-  // Restore borders on main summary table
-  sheet.getRange(2, 1, 14, newHeaders.length).setBorder(true, true, true, true, true, true);
 
   // Re-place profit table at its new correct column
   if (hasProfitTable) {
@@ -1556,9 +1775,8 @@ function testAddReceiptWithMultiplePhotos() {
     const testCategory = CATEGORIES[0];
     const fileLinks = uploadPhotosToDrive(
       [testImageBase64, testImageBase64, testImageBase64], // 3 photos
-      '2025-10-08',
-      testCategory,
-      'Test User'
+      parseReceiptDate('2025-10-08'),
+      testCategory
     );
     Logger.log('Photos uploaded successfully: ' + fileLinks.length + ' files');
 
