@@ -20,11 +20,32 @@ const DRAWER_SHEET = 'Drawer';
 const LOG_SHEET = 'Log';
 const DENOMINATIONS = [100, 50, 20, 10, 5, 2, 1]; // order must match Log tab columns C-F
 
-const API_KEY_USERS = {
-    'Levi-APIKEY': 'Levi',
-    'Kate-APIKEY': 'Kate',
-    'Noah-APIKEY': 'Noah',
-  };
+// ---- API keys ----------------------------------------------
+
+/**
+ * Returns the API key → user name map from Script Properties, stored as JSON
+ * like {"a-long-random-key": "Levi"}. Throws if it is missing or malformed.
+ */
+function getApiKeyUsers() {
+  const raw = PropertiesService.getScriptProperties().getProperty('API_KEY_USERS');
+  if (!raw) {
+    throw new Error('API_KEY_USERS is not set in Script Properties.');
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new Error('API_KEY_USERS in Script Properties is not valid JSON.');
+  }
+}
+
+/**
+ * Returns the user name for an API key, or null if the key isn't valid.
+ */
+function getUserForApiKey(apiKey) {
+  const users = getApiKeyUsers();
+  // Own properties only: users['constructor'] would match a built-in and pass
+  return Object.prototype.hasOwnProperty.call(users, apiKey) ? users[apiKey] : null;
+}
 
 // ---- Utility -----------------------------------------------
 
@@ -254,7 +275,7 @@ function doGet(e) {
   try {
     // SECURITY CHECK: Verify API key (expects ?apiKey=... in query params)
     const apiKey = e && e.parameter && e.parameter.apiKey;
-    if (!apiKey || !API_KEY_USERS[apiKey]) {
+    if (!getUserForApiKey(apiKey)) {
       return ContentService.createTextOutput(JSON.stringify({
         result: 'error',
         message: 'Invalid or missing API key.'
@@ -293,8 +314,7 @@ function doPost(e) {
   try {
     const body = JSON.parse(e.postData.contents);
     // SECURITY CHECK: Verify API key (expects {"apiKey": "..."} in JSON body)
-    const apiKey = body.apiKey;
-    if (!apiKey || !API_KEY_USERS[apiKey]) {
+    if (!getUserForApiKey(body.apiKey)) {
       return ContentService.createTextOutput(JSON.stringify({
         result: 'error',
         message: 'Invalid or missing API key.'

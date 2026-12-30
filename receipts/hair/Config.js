@@ -3,20 +3,12 @@
 // ============================================================
 // Paste this into the hair Apps Script project next to
 // receipts/ReceiptTrackingAutomation.js.
-// This repo is public: enter real API keys and folder IDs in the
-// Apps Script editor only, and never commit them here.
+// API keys and the Drive folder ID are not set here. They live in
+// Script Properties: see Setup in the README.
 
 // Expense categories shown in the monthly summary table.
 // Edit this array, then run: Manage Transactions → Add Categories from Code
 const CATEGORIES = ['Retail Shelf', 'Gas', 'Rent', 'Backbar', 'Misc'];
-
-const API_KEY_USERS = {
-  'Key1': 'Levi',
-  'Key2': 'Kate',
-  'Key3': 'Noah',
-};
-
-const RECEIPTS_FOLDER_ID = '1wfFJ-NbbMA4b4bC64uMftmb6exjaQ876';
 
 // Maps user-friendly input text to the category name above.
 // Add aliases here when the API or manual entry needs shorthand.

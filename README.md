@@ -18,11 +18,16 @@ Saves each receipt to a transaction log in Google Sheets, adds it to the monthly
 ### Setup
 1. Create a Google Sheet, then open Extensions → Apps Script.
 2. Add the two files from the table above.
-3. In the Apps Script editor, set the real values for `API_KEY_USERS` and `RECEIPTS_FOLDER_ID`. This repo is public, so don't commit them.
+3. Open Project Settings → Script Properties and add the properties below. This repo is public, so keep the real values there and never in the code.
 4. Check the time zone under Project Settings.
 5. Reload the sheet and run Receipt Tracking → Initialize Spreadsheet.
 6. Deploy → New deployment → Web app. Execute as yourself, with access set to Anyone.
 7. Put the web app URL and an API key in the Apple Shortcut.
+
+| Script Property | Value |
+|---|---|
+| `API_KEY_USERS` | JSON of key to user name, for example `{"a-long-random-key": "Levi", "another-long-key": "Kate"}` |
+| `RECEIPTS_FOLDER_ID` | The ID at the end of the Drive folder's URL. If unset, the first photo creates a Receipts folder and saves its ID here |
 
 After changing the script, publish it with Deploy → Manage deployments → Edit → New version. The URL stays the same.
 
@@ -40,7 +45,7 @@ POST to the web app URL with JSON:
 
 ## Cash drawer
 
-Tracks bill counts and warns when a denomination runs low. Set the keys in `API_KEY_USERS` at the top of the script, run Cash Drawer → Setup Sheets once, then deploy it as a web app as described above.
+Tracks bill counts and warns when a denomination runs low. Add an `API_KEY_USERS` Script Property as described above, run Cash Drawer → Setup Sheets once, then deploy it as a web app as described above.
 
 - GET with `?apiKey=...` returns the drawer status.
 - POST with `apiKey`, `action` (`delta` or `set`), `bills` (for example `{"20": 2, "5": -3}`) and an optional `note` updates the counts.

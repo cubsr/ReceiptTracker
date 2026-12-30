@@ -1,4 +1,4 @@
-debugFlag = true;
+const debugFlag = false; // true adds a menu of test tools that write fake data to the real sheet
 /**
  * Creates custom menu in Google Sheets
  */
@@ -8,24 +8,23 @@ function onOpen() {
     .addItem('Add Manual Entries to Sheet', 'applyManualEntries')
     .addItem('Add Categories from Code', 'regenerateSheetCategories')
     .addToUi();
-  if (!debugFlag) {return;}
   ui.createMenu('Receipt Tracking')
     .addItem('Initialize Spreadsheet', 'initializeSpreadsheet')
     .addItem('Add Profit Table', 'addProfitTable')
     .addItem('Add Net Results Table', 'addNetResultsTable')
     .addItem('Add Manual Entries Log (Migration)', 'addManualEntriesLogToSheet')
-    .addSeparator()
-    .addItem('Populate Test Data', 'populateTestData')
-    .addSeparator()
-    .addItem('Show Valid Categories', 'showValidCategories')
-    .addItem('Test Dynamic Categories', 'testDynamicCategories')
     .addItem('Create Receipts Folder', 'createReceiptsFolderAndGetId')
     .addToUi();
-  
+  if (!debugFlag) {return;}
+  ui.createMenu('Receipt Tracking Tests')
+    .addItem('Populate Test Data', 'populateTestData')
+    .addItem('Show Valid Categories', 'showValidCategories')
+    .addItem('Test Dynamic Categories', 'testDynamicCategories')
+    .addToUi();
 }
 
 // CATEGORIES, CATEGORY_ALIASES → Config
-// API_KEY_USERS, RECEIPTS_FOLDER_ID → Config
+// API_KEY_USERS, RECEIPTS_FOLDER_ID → Script Properties (Project Settings)
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
                 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -33,6 +32,31 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
 const MANUAL_LOG_START_COL = 9; // Column I — manual entries log (to the right of the transaction log)
 
 const LOCK_WAIT_MS = 30000; // how long a write waits for another receipt or menu action to finish
+
+/**
+ * Returns the API key → user name map from Script Properties, stored as JSON
+ * like {"a-long-random-key": "Levi"}. Throws if it is missing or malformed.
+ */
+function getApiKeyUsers() {
+  const raw = PropertiesService.getScriptProperties().getProperty('API_KEY_USERS');
+  if (!raw) {
+    throw new Error('API_KEY_USERS is not set in Script Properties.');
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new Error('API_KEY_USERS in Script Properties is not valid JSON.');
+  }
+}
+
+/**
+ * Returns the user name for an API key, or null if the key isn't valid.
+ */
+function getUserForApiKey(apiKey) {
+  const users = getApiKeyUsers();
+  // Own properties only: users['constructor'] would match a built-in and pass
+  return Object.prototype.hasOwnProperty.call(users, apiKey) ? users[apiKey] : null;
+}
 
 /**
  * Parses a receipt date in the script timezone. new Date('YYYY-MM-DD') would
@@ -96,15 +120,21 @@ function doPost(e) {
     const params = JSON.parse(e.postData.contents);
     
     // SECURITY CHECK: Verify API key
-    if (!params.apiKey || !API_KEY_USERS[params.apiKey]) {
+    let userName;
+    try {
+      userName = getUserForApiKey(params.apiKey);
+    } catch (error) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: 'Receipt tracker is not set up: ' + error.message
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+    if (!userName) {
       return ContentService.createTextOutput(JSON.stringify({
         success: false,
         error: 'Invalid or missing API key. Please check your shortcut configuration.'
       })).setMimeType(ContentService.MimeType.JSON);
     }
-    
-    // Get user name from API key
-    const userName = API_KEY_USERS[params.apiKey];
     
     // Validate required fields
     if (!params.date || !params.category || !params.amount) {
@@ -266,12 +296,20 @@ function uploadPhotoToDrive(base64Data, dateString, category, userName, photoInd
   
   // Get or create root Receipts folder
   let rootFolder;
-  try {
-    rootFolder = DriveApp.getFolderById(RECEIPTS_FOLDER_ID);
-  } catch (e) {
-    // If folder ID not set or invalid, create in root
+  const properties = PropertiesService.getScriptProperties();
+  const folderId = properties.getProperty('RECEIPTS_FOLDER_ID');
+  if (!folderId) {
+    // First upload: create the folder and remember it for later uploads
     rootFolder = DriveApp.createFolder('Receipts');
-    Logger.log('Created Receipts folder. ID: ' + rootFolder.getId());
+    properties.setProperty('RECEIPTS_FOLDER_ID', rootFolder.getId());
+  } else {
+    try {
+      rootFolder = DriveApp.getFolderById(folderId);
+    } catch (e) {
+      // Saved ID can't be opened. Keep it, since the failure may be temporary
+      rootFolder = DriveApp.createFolder('Receipts');
+      Logger.log('Could not open RECEIPTS_FOLDER_ID. Created Receipts folder. ID: ' + rootFolder.getId());
+    }
   }
   
   // Get or create year folder
@@ -1409,10 +1447,25 @@ function initializeCurrentYear() {
 }
 
 /**
+ * Asks before a test tool writes to the real year sheet.
+ */
+function confirmTestData() {
+  const ui = SpreadsheetApp.getUi();
+  const response = ui.alert(
+    'Write test data?',
+    `This adds fake receipts to the real ${new Date().getFullYear()} sheet and its totals. There is no menu option to remove them.`,
+    ui.ButtonSet.YES_NO
+  );
+  return response === ui.Button.YES;
+}
+
+/**
  * POPULATE TEST DATA - Adds realistic fake data to see how the sheet looks
  * Run this after initializing the spreadsheet to see it in action
  */
 function populateTestData() {
+  if (!confirmTestData()) return;
+
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const year = new Date().getFullYear();
 
@@ -1423,8 +1476,7 @@ function populateTestData() {
     Logger.log('Created sheet for ' + year);
   }
 
-  // Derive users from API_KEY_USERS in Config.js
-  const users = Object.values(API_KEY_USERS);
+  const users = Object.values(getApiKeyUsers());
 
   // Build test entries dynamically from the current CATEGORIES array.
   // Spreads entries across all 12 months: every category gets at least one
@@ -1545,6 +1597,8 @@ function testCategoryAliases() {
  * Shows that new categories are automatically added to the sheet
  */
 function testDynamicCategories() {
+  if (!confirmTestData()) return;
+
   Logger.log('Testing dynamic category creation...\n');
   
   const year = new Date().getFullYear();
@@ -1594,6 +1648,6 @@ function createReceiptsFolderAndGetId() {
   const folder = DriveApp.createFolder('Receipts');
   Logger.log('Receipts folder created!');
   Logger.log('Folder ID: ' + folder.getId());
-  Logger.log('Update RECEIPTS_FOLDER_ID in your script with this ID');
+  Logger.log('Set RECEIPTS_FOLDER_ID in Script Properties to this ID');
   return folder.getId();
 }
